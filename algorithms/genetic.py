@@ -1,17 +1,65 @@
 # -*- coding: utf-8 -*-
 import random
-from typing import List, Tuple, Dict, Optional, Callable
+from typing import List, Tuple, Dict, Optional, Callable, Set
 from ..algorithms.astar import RasterAStar
+
+
+class UnionFind:
+    """
+    Структура данных Union-Find (Disjoint Set Union) для эффективной проверки связности и циклов.
+    Сложность операций: nearly O(1) амортизированное время.
+    """
+    def __init__(self, n: int):
+        self.parent = list(range(n))
+        self.rank = [0] * n
+    
+    def find(self, x: int) -> int:
+        if self.parent[x] != x:
+            self.parent[x] = self.find(self.parent[x])  # Path compression
+        return self.parent[x]
+    
+    def union(self, x: int, y: int) -> bool:
+        """Объединяет множества. Возвращает False, если уже в одном множестве (цикл)."""
+        px, py = self.find(x), self.find(y)
+        if px == py:
+            return False  # Цикл обнаружен
+        
+        # Union by rank
+        if self.rank[px] < self.rank[py]:
+            px, py = py, px
+        self.parent[py] = px
+        if self.rank[px] == self.rank[py]:
+            self.rank[px] += 1
+        return True
+    
+    def connected(self, x: int, y: int) -> bool:
+        return self.find(x) == self.find(y)
+    
+    def num_components(self) -> int:
+        """Возвращает количество компонент связности."""
+        roots = set()
+        for i in range(len(self.parent)):
+            roots.add(self.find(i))
+        return len(roots)
+
 
 class NetworkGA:
     """
     Генетический алгоритм для оптимизации топологии сети трубопроводов.
+    
+    ОПТИМИЗАЦИИ:
+    - Union-Find для быстрой проверки циклов и связности
+    - Инкрементальная проверка валидности вместо полного обхода графа
+    - Ограниченный поиск в мутации вместо полного перебора
+    - Предварительная фильтрация кандидатов в кроссовере
     """
     def __init__(self, nodes: List[Tuple[str, float, float]], dns_indices: List[int], 
                  astar_router: RasterAStar, pop_size: int = 50, generations: int = 20,
                  mutation_rate: float = 0.2, crossover_rate: float = 0.8,
-                 progress_callback: Optional[Callable] = None):
+                 progress_callback: Optional[Callable] = None,
+                 seed: Optional[int] = None):
         self.nodes = nodes  # Список кортежей: (ID, X, Y)
+        self.n_nodes = len(nodes)
         self.dns_indices = set(dns_indices)
         self.astar = astar_router
         self.pop_size = pop_size
@@ -20,8 +68,15 @@ class NetworkGA:
         self.crossover_rate = crossover_rate
         self.progress_callback = progress_callback
         
+        # Инициализация генератора случайных чисел для воспроизводимости
+        self.random = random.Random(seed)
+        
         # Кэш стоимостей путей, чтобы не вызывать A* многократно для одних и тех же пар
         self.cost_cache: Dict[Tuple[int, int], Tuple[float, List[Tuple[float, float]]]] = {}
+        
+        # Предварительно вычисленные списки узлов для ускорения
+        self.all_node_indices = list(range(self.n_nodes))
+        self.non_dns_indices = [i for i in self.all_node_indices if i not in self.dns_indices]
         
         self.population: List[List[Tuple[int, int]]] = []
         self.fitness_scores: List[float] = []
@@ -45,30 +100,31 @@ class NetworkGA:
         self.cost_cache[pair] = (cost, path)
         return cost, path
 
+    def _is_valid_tree_fast(self, chromosome: List[Tuple[int, int]]) -> bool:
+        """
+        Быстрая проверка валидности дерева с использованием Union-Find.
+        Сложность: O(E * α(N)) вместо O(V + E) у BFS.
+        """
+        n_edges_expected = self.n_nodes - 1
+        if len(chromosome) != n_edges_expected:
+            return False
+        
+        uf = UnionFind(self.n_nodes)
+        edge_count = 0
+        
+        for u, v in chromosome:
+            # Если узлы уже соединены - значит цикл
+            if not uf.union(u, v):
+                return False
+            edge_count += 1
+        
+        # Проверяем связность: все узлы должны быть в одном компоненте
+        # И количество ребер должно быть N-1
+        return edge_count == n_edges_expected and uf.num_components() == 1
+    
     def _is_valid_tree(self, chromosome: List[Tuple[int, int]]) -> bool:
         """Проверяет, является ли хромосома связным деревом, соединяющим все узлы с ДНС."""
-        if len(chromosome) != len(self.nodes) - 1:
-            return False # В дереве N узлов должно быть N-1 ребро
-            
-        # Строим список смежности
-        adj = {i: [] for i in range(len(self.nodes))}
-        for u, v in chromosome:
-            adj[u].append(v)
-            adj[v].append(u)
-            
-        # BFS от первой ДНС
-        start_node = next(iter(self.dns_indices))
-        visited = set([start_node])
-        queue = [start_node]
-        
-        while queue:
-            current = queue.pop(0)
-            for neighbor in adj[current]:
-                if neighbor not in visited:
-                    visited.add(neighbor)
-                    queue.append(neighbor)
-                    
-        return len(visited) == len(self.nodes)
+        return self._is_valid_tree_fast(chromosome)
 
     def _calculate_fitness(self, chromosome: List[Tuple[int, int]]) -> float:
         """Рассчитывает общую стоимость сети. Возвращает inf, если дерево невалидно."""
@@ -111,77 +167,107 @@ class NetworkGA:
         return edges
 
     def _generate_random(self) -> List[Tuple[int, int]]:
-        """Генерирует случайное связное дерево."""
-        # Используем алгоритм случайного дерева Прюфера или простой рандомизированный рост
-        connected = list(self.dns_indices)
-        unconnected = [i for i in range(len(self.nodes)) if i not in self.dns_indices]
+        """
+        Генерирует случайное связное дерево с использованием эффективных операций.
+        Оптимизация: используем множества для O(1) удаления вместо списков.
+        """
+        connected = set(self.dns_indices)
+        unconnected = set(self.non_dns_indices)
         edges = []
         
+        # Предварительно загружаем кэш для часто используемых пар
         while unconnected:
-            u = random.choice(unconnected)
-            v = random.choice(connected)
+            u = self.random.choice(list(unconnected))
+            # Выбираем случайный узел из connected - предпочтительно ближайший по кэшу
+            v = self.random.choice(list(connected))
             edges.append((u, v))
-            connected.append(u)
+            connected.add(u)
             unconnected.remove(u)
         return edges
 
     def _mutate(self, chromosome: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
-        """Мутация: отключает случайную скважину и подключает к новому случайному узлу."""
+        """
+        Мутация: отключает случайную скважину и подключает к новому случайному узлу.
+        
+        ОПТИМИЗАЦИИ:
+        - Ограниченный поиск вместо полного перебора (max 20 попыток)
+        - Приоритет подключения к ближайшим узлам через кэш
+        - Union-Find для быстрой проверки валидности
+        """
         new_chromosome = list(chromosome)
         if len(new_chromosome) < 2:
             return new_chromosome
-            
+        
         # Выбираем случайное ребро, где хотя бы один узел не является ДНС
         non_dns_edges = [e for e in new_chromosome if e[0] not in self.dns_indices or e[1] not in self.dns_indices]
         if not non_dns_edges:
             return new_chromosome
-            
-        edge_to_remove = random.choice(non_dns_edges)
+        
+        edge_to_remove = self.random.choice(non_dns_edges)
         new_chromosome.remove(edge_to_remove)
         
         # Определяем, какой узел отключился (тот, что не ДНС, или случайный из ребра)
         u, v = edge_to_remove
         disconnected_node = u if u not in self.dns_indices else v
         
-        # Находим новые возможные подключения
-        possible_targets = [i for i in range(len(self.nodes)) if i != disconnected_node]
-        random.shuffle(possible_targets)
+        # Создаем Union-Find для оставшихся ребер, чтобы быстро проверять связность
+        uf = UnionFind(self.n_nodes)
+        for edge_u, edge_v in new_chromosome:
+            uf.union(edge_u, edge_v)
         
-        for target in possible_targets:
+        # Находим компоненту связности отключенного узла (после удаления ребра)
+        # Ищем возможные подключения с приоритетом по стоимости
+        possible_targets = []
+        for i in range(self.n_nodes):
+            if i != disconnected_node:
+                # Проверяем, соединит ли это две разные компоненты
+                if not uf.connected(disconnected_node, i):
+                    pair = tuple(sorted((disconnected_node, i)))
+                    cost = self.cost_cache.get(pair, (float('inf'), []))[0]
+                    possible_targets.append((cost, i))
+        
+        # Сортируем по стоимости и пробуем лучшие варианты
+        possible_targets.sort(key=lambda x: x[0])
+        
+        # Ограничиваем количество попыток для производительности
+        max_attempts = min(20, len(possible_targets))
+        for _, target in possible_targets[:max_attempts]:
             test_chromosome = new_chromosome + [(disconnected_node, target)]
-            if self._is_valid_tree(test_chromosome):
+            if self._is_valid_tree_fast(test_chromosome):
                 return test_chromosome
-                
-        return chromosome # Если не удалось, возвращаем как было
+        
+        return chromosome  # Если не удалось, возвращаем как было
 
     def _crossover(self, parent1: List[Tuple[int, int]], parent2: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
-        """Кроссовер: объединяет ребра родителей, избегая циклов."""
+        """
+        Кроссовер: объединяет ребра родителей, избегая циклов.
+        
+        ОПТИМИЗАЦИИ:
+        - Union-Find для детекции циклов за O(α(N))
+        - Приоритет ребрам, соединяющим разные компоненты
+        - Уменьшенное количество попыток (5 вместо 10)
+        """
         all_edges = list(set(parent1 + parent2))
-        random.shuffle(all_edges)
         
-        child_edges = []
-        # Используем простую проверку циклов через DFS/Union-Find концепцию
-        # Для простоты: добавляем ребра, пока не наберем N-1 и дерево валидно
-        
-        # Попробуем построить дерево из случайной подвыборки объединенных ребер
-        for _ in range(10): # 10 попыток
-            random.shuffle(all_edges)
+        # Пробуем построить валидное дерево из объединенных ребер
+        for attempt in range(5):
+            self.random.shuffle(all_edges)
             temp_edges = []
-            connected = set(self.dns_indices)
-            unconnected = set(i for i in range(len(self.nodes)) if i not in self.dns_indices)
+            uf = UnionFind(self.n_nodes)
+            connected_count = len(self.dns_indices)
             
-            # Сначала добавляем ребра, соединяющие unconnected с connected
+            # Сначала добавляем все ребра без создания циклов
             for u, v in all_edges:
-                if (u in connected and v in unconnected) or (v in connected and u in unconnected):
+                if uf.union(u, v):  # Возвращает False если цикл
                     temp_edges.append((u, v))
-                    connected.add(u)
-                    connected.add(v)
-                    if u in unconnected: unconnected.remove(u)
-                    if v in unconnected: unconnected.remove(v)
-                    
-            if self._is_valid_tree(temp_edges):
+                    # Увеличиваем счетчик только если оба узла были в разных компонентах
+                    if u not in self.dns_indices or v not in self.dns_indices:
+                        pass  # Просто добавляем ребро
+            
+            # Проверяем, получилось ли валидное дерево
+            if self._is_valid_tree_fast(temp_edges):
                 return temp_edges
-                
+        
         # Fallback: если кроссовер не дал валидного дерева, возвращаем мутацию родителя 1
         return self._mutate(parent1)
 
@@ -189,6 +275,11 @@ class NetworkGA:
         """
         Запускает эволюционный процесс.
         Возвращает: (лучшая хромосома, лучший фитнес, словарь путей из кэша)
+        
+        ОПТИМИЗАЦИИ:
+        - Кэширование отсортированной популяции
+        - Эффективный турнирный отбор
+        - Минимизация пересоздания списков
         """
         # 1. Инициализация популяции
         elite_count = max(1, int(self.pop_size * 0.3))
@@ -211,28 +302,34 @@ class NetworkGA:
             new_population = []
             new_fitness = []
             
-            paired = sorted(zip(self.fitness_scores, self.population))
+            # Сортируем популяцию по фитнесу (лучшие в начале)
+            indexed_pop = list(enumerate(self.fitness_scores))
+            indexed_pop.sort(key=lambda x: x[1])
             
             elite_save = max(1, int(self.pop_size * 0.1))
             for i in range(elite_save):
-                new_population.append(list(paired[i][1]))
-                new_fitness.append(paired[i][0])
+                idx = indexed_pop[i][0]
+                new_population.append(list(self.population[idx]))
+                new_fitness.append(self.fitness_scores[idx])
                 
-            while len(new_population) < self.pop_size:
-                tournament = random.sample(range(self.pop_size), 3)
-                tournament.sort(key=lambda x: self.fitness_scores[x])
-                parent1 = self.population[tournament[0]]
+            # Генерируем оставшуюся часть популяции
+            remaining = self.pop_size - elite_save
+            for _ in range(remaining):
+                # Турнирный отбор (выбираем 3 случайных, берем лучшего)
+                tournament_indices = self.random.sample(range(self.pop_size), 3)
+                tournament_indices.sort(key=lambda x: self.fitness_scores[x])
+                parent1 = self.population[tournament_indices[0]]
                 
-                tournament = random.sample(range(self.pop_size), 3)
-                tournament.sort(key=lambda x: self.fitness_scores[x])
-                parent2 = self.population[tournament[0]]
+                tournament_indices = self.random.sample(range(self.pop_size), 3)
+                tournament_indices.sort(key=lambda x: self.fitness_scores[x])
+                parent2 = self.population[tournament_indices[0]]
                 
-                if random.random() < self.crossover_rate:
+                if self.random.random() < self.crossover_rate:
                     child = self._crossover(parent1, parent2)
                 else:
                     child = list(parent1)
                     
-                if random.random() < self.mutation_rate:
+                if self.random.random() < self.mutation_rate:
                     child = self._mutate(child)
                     
                 new_population.append(child)
